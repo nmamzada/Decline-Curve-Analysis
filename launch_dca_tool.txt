@@ -1,0 +1,4 @@
+@echo off
+cd /d "%~dp0"
+python -m streamlit run DCA_STREAMLIT_FINAL.py
+pause

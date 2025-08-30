@@ -1,0 +1,187 @@
+import base64
+import io
+import pandas as pd
+import numpy as np
+from scipy.optimize import curve_fit
+
+# Arps decline functions
+def arps_exponential(t, qi, di):
+    return qi * np.exp(-di * t)
+
+def arps_harmonic(t, qi, di):
+    return qi / (1 + di * t)
+
+def arps_hyperbolic(t, qi, di, b):
+    return qi / (1 + b * di * t)**(1 / b)
+
+# Dash imports
+import dash
+from dash import dcc, html, Input, Output, State
+import dash_table
+import plotly.graph_objects as go
+
+# Initialize app
+app = dash.Dash(__name__)
+server = app.server
+
+# Layout
+dashboard = html.Div([
+    html.H2("📉 Decline Curve Analysis Dashboard"),
+    dcc.Store(id='full-data'),       # complete dataset
+    dcc.Store(id='history-store', data=[]),
+
+    html.Div([
+        dcc.Upload(
+            id='upload-data',
+            children=html.Div(['Drag & drop or click to select a file (CSV or Excel)']),
+            style={'width':'60%','height':'50px','lineHeight':'50px',
+                   'borderWidth':'1px','borderStyle':'dashed','borderRadius':'5px',
+                   'textAlign':'center','marginBottom':'10px'},
+            multiple=False
+        ),
+        html.Div(id='output-data-upload', style={'color':'green'}),
+        html.Label('Select Well:'),
+        dcc.Dropdown(id='well-dropdown', placeholder='All Wells', style={'width':'60%'})
+    ]),
+
+    html.Div([
+        html.Button('Refit & Forecast', id='refit-button', n_clicks=0),
+        html.Button('Delete Selected', id='delete-button', n_clicks=0),
+        html.Button('Undo', id='undo-button', n_clicks=0)
+    ], style={'marginTop':'10px','marginBottom':'10px'}),
+
+    html.Div([
+        dash_table.DataTable(
+            id='data-table',
+            columns=[{'name':'Well','id':'Well'},{'name':'Date','id':'Date'},
+                     {'name':'Rate','id':'Rate'},{'name':'Cumulative','id':'Cumulative'},{'name':'Time','id':'Time'}],
+            data=[], editable=True, row_deletable=True, page_size=10,
+            style_table={'overflowX':'auto','maxHeight':'300px'}
+        ),
+        html.Br(),
+        dash_table.DataTable(
+            id='param-table',
+            columns=[{'name':'Parameter','id':'param'},{'name':'Value','id':'value'}], data=[]
+        )
+    ], style={'width':'90%','padding':'20px'}),
+
+    html.Div([
+        dcc.Graph(id='rate-time-graph', config={'modeBarButtonsToAdd':['lasso2d']}),
+        dcc.Graph(id='rate-cum-graph')
+    ], style={'width':'90%','display':'inline-block'}),
+
+    html.Div([
+        html.H3('Custom Parameter Plot'),
+        html.Div([
+            html.Label('qi:'), dcc.Input(id='qi-input', type='number', placeholder='qi', style={'marginRight':'10px'}),
+            html.Label('di:'), dcc.Input(id='di-input', type='number', placeholder='di', style={'marginRight':'10px'}),
+            html.Label('b:'), dcc.Input(id='b-input', type='number', placeholder='b', style={'marginRight':'10px'}),
+            html.Button('Plot Custom', id='custom-button', n_clicks=0)
+        ], style={'marginBottom':'10px'}),
+        dash_table.DataTable(id='custom-param-table',
+                             columns=[{'name':'Parameter','id':'param'},{'name':'Value','id':'value'}], data=[]),
+        dcc.Graph(id='custom-graph')
+    ], style={'borderTop':'1px solid #ccc','padding':'20px'})
+])
+
+app.layout = dashboard
+
+# Flexible column detection
+def parse_contents(contents, filename):
+    content_type, content_string = contents.split(',')
+    decoded = base64.b64decode(content_string)
+    try:
+        if filename and filename.lower().endswith('.csv'):
+            df = pd.read_csv(io.StringIO(decoded.decode('utf-8')))
+        else:
+            sheets = pd.read_excel(io.BytesIO(decoded), sheet_name=None)
+            df = pd.concat(sheets.values(), ignore_index=True)
+        cols = {c.lower():c for c in df.columns}
+        date_c = next((cols[k] for k in cols if 'date' in k), None)
+        rate_c = next((cols[k] for k in cols if 'rate' in k), None)
+        cum_c = next((cols[k] for k in cols if 'cum' in k), None)
+        well_c = next((cols[k] for k in cols if 'well' in k), None)
+        if not all([date_c, rate_c, cum_c, well_c]):
+            raise ValueError('Missing required columns')
+        df = df.rename(columns={date_c:'Date', rate_c:'Rate', cum_c:'Cumulative', well_c:'Well'})
+        df['Date'] = pd.to_datetime(df['Date'])
+        df = df.sort_values('Date')
+        df['Time'] = (df['Date'] - df['Date'].min()).dt.total_seconds()/(3600*24*30)
+        return df.to_dict('records')
+    except Exception as e:
+        print(f'Parse error: {e}')
+        return []
+
+# Upload populates full-data and dropdown options
+@app.callback(
+    Output('full-data','data'),
+    Output('output-data-upload','children'),
+    Output('well-dropdown','options'),
+    Input('upload-data','contents'),
+    State('upload-data','filename')
+)
+def update_upload(contents, filename):
+    if not contents:
+        return [], '', []
+    recs = parse_contents(contents, filename)
+    wells = sorted({r['Well'] for r in recs})
+    options = [{'label':w,'value':w} for w in wells]
+    options.insert(0, {'label':'All Wells','value':'All'})
+    msg = f'Loaded {len(recs)} rows.'
+    return recs, msg, options
+
+# Combined callback: filter, delete, and undo
+@app.callback(
+    Output('data-table','data'),
+    Output('history-store','data'),
+    Input('well-dropdown','value'),
+    Input('delete-button','n_clicks'),
+    Input('undo-button','n_clicks'),
+    Input('rate-time-graph','selectedData'),
+    State('full-data','data'),
+    State('data-table','data'),
+    State('history-store','data')
+)
+def update_table(well, delete_clicks, undo_clicks, selectedData, full_data, current_data, history):
+    ctx = dash.callback_context
+    # Initial load or dropdown change
+    if not ctx.triggered or ctx.triggered[0]['prop_id'].startswith('well-dropdown'):
+        data = full_data or []
+        if well and well != 'All':
+            data = [r for r in data if r['Well'] == well]
+        return data, [data]
+    prop = ctx.triggered[0]['prop_id'].split('.')[0]
+    # Delete selected points
+    if prop == 'delete-button' and selectedData and current_data:
+        prev = current_data.copy()
+        times = {pt['x'] for pt in selectedData['points']}
+        filtered = [r for r in prev if r['Time'] not in times]
+        return filtered, history + [prev]
+    # Undo last delete
+    if prop == 'undo-button' and history:
+        last = history[-1]
+        return last, history[:-1]
+    # Default: return current
+    return current_data, history
+
+# Remove the old filter_table and manage_history callbacks(delete_clicks, undo_clicks, selected, current, history):
+    ctx = dash.callback_context
+    if not ctx.triggered:
+        return current, history
+    prop = ctx.triggered[0]['prop_id'].split('.')[0]
+    # Delete selected points
+    if prop=='delete-button' and selected:
+        prev = current.copy()
+        times = {pt['x'] for pt in selected['points']}
+        filtered = [r for r in prev if r['Time'] not in times]
+        return filtered, history + [prev]
+    # Undo last delete
+    if prop=='undo-button' and history:
+        last = history[-1]
+        return last, history[:-1]
+    # Default
+    return current, history
+
+if __name__=='__main__':
+    app.run(debug=True)=='__main__'
+    app.run(debug=True)

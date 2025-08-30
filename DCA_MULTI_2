@@ -1,0 +1,261 @@
+import base64
+import io
+import pandas as pd
+import numpy as np
+from scipy.optimize import curve_fit
+
+import dash
+from dash import dcc, html, Input, Output, State
+import dash_table
+import plotly.graph_objects as go
+
+# Arps decline functions
+def arps_exponential(t, qi, di):
+    return qi * np.exp(-di * t)
+
+def arps_harmonic(t, qi, di):
+    return qi / (1 + di * t)
+
+def arps_hyperbolic(t, qi, di, b):
+    return qi / (1 + b * di * t)**(1 / b)
+
+# Initialize Dash app
+app = dash.Dash(__name__)
+server = app.server
+
+# App layout
+app.layout = html.Div([
+    html.H2("Decline Curve Analysis Dashboard"),
+    dcc.Store(id='full-data'),
+    dcc.Store(id='history-store', data=[]),
+    html.Div([
+        dcc.Upload(
+            id='upload-data',
+            children=html.Div(['📂 Drag & drop or click to select a file (CSV/Excel)']),
+            style={
+                'width': '60%', 'height': '50px', 'lineHeight': '50px',
+                'borderWidth': '1px', 'borderStyle': 'dashed', 'borderRadius': '5px',
+                'textAlign': 'center', 'marginBottom': '10px'
+            }, multiple=False
+        ),
+        html.Div(id='upload-message', style={'color': 'green'}),
+        html.Label('Select Well:'),
+        dcc.Dropdown(id='well-dropdown', placeholder='All Wells', style={'width': '60%'})
+    ]),
+    html.Div([
+        html.Button('Refit & Forecast', id='refit-btn', n_clicks=0),
+        html.Button('Delete Selected', id='delete-btn', n_clicks=0),
+        html.Button('Undo', id='undo-btn', n_clicks=0)
+    ], style={'margin': '10px 0'}),
+    html.Div([
+        dash_table.DataTable(
+            id='data-table',
+            columns=[{'name': c, 'id': c} for c in ['Well','Date','Rate','Cumulative','Time']],
+            data=[], editable=True, row_deletable=True, page_size=10,
+            style_table={'overflowX': 'auto', 'maxHeight': '300px'}
+        ),
+        html.Br(),
+        dash_table.DataTable(
+            id='param-table',
+            columns=[{'name': 'Parameter', 'id': 'param'}, {'name': 'Value', 'id': 'value'}],
+            data=[]
+        )
+    ], style={'width': '90%', 'padding': '20px'}),
+    html.Div([
+        dcc.Graph(id='rate-time-fig', config={'modeBarButtonsToAdd': ['lasso2d']}),
+        dcc.Graph(id='rate-cum-fig')
+    ], style={'width': '90%', 'display': 'inline-block'}),
+    html.H3('Custom Parameter Plot'),
+    html.Div([
+        html.Label('qi:'), dcc.Input(id='qi-input', type='number', placeholder='qi', style={'marginRight':'10px'}),
+        html.Label('di:'), dcc.Input(id='di-input', type='number', placeholder='di', style={'marginRight':'10px'}),
+        html.Label('b:'), dcc.Input(id='b-input', type='number', placeholder='b', style={'marginRight':'10px'}),
+        html.Button('Plot Custom', id='custom-btn', n_clicks=0)
+    ], style={'marginBottom':'10px'}),
+    dash_table.DataTable(
+        id='custom-param-table',
+        columns=[{'name': 'Parameter', 'id': 'param'}, {'name': 'Value', 'id': 'value'}],
+        data=[]
+    ),
+    dcc.Graph(id='custom-fig')
+])
+
+# Helper to parse uploaded contents into standardized records
+def parse_contents(contents, filename):
+    content_type, content_string = contents.split(',')
+    decoded = base64.b64decode(content_string)
+    try:
+        if filename.lower().endswith('.csv'):
+            df = pd.read_csv(io.StringIO(decoded.decode('utf-8')))
+        else:
+            sheets = pd.read_excel(io.BytesIO(decoded), sheet_name=None)
+            df = pd.concat(sheets.values(), ignore_index=True)
+        cols = {c.lower(): c for c in df.columns}
+        date_col = next((cols[k] for k in cols if 'date' in k), None)
+        rate_col = next((cols[k] for k in cols if 'rate' in k), None)
+        cum_col = next((cols[k] for k in cols if 'cum' in k), None)
+        well_col = next((cols[k] for k in cols if 'well' in k), None)
+        if None in (date_col, rate_col, cum_col, well_col):
+            raise ValueError('Missing required columns')
+        df = df.rename(columns={date_col: 'Date', rate_col: 'Rate', cum_col: 'Cumulative', well_col: 'Well'})
+        df['Date'] = pd.to_datetime(df['Date'])
+        df = df.sort_values(['Well','Date'])
+        df['Time'] = (df['Date'] - df['Date'].min()).dt.total_seconds() / (3600*24*30)
+        return df.to_dict('records')
+    except Exception as e:
+        print(f'Parse error: {e}')
+        return []
+
+# 1) Upload callback: load full data and populate wells dropdown
+def update_upload_callback(contents, filename):
+    if not contents:
+        return [], '', []
+    records = parse_contents(contents, filename)
+    wells = sorted({r['Well'] for r in records})
+    options = [{'label': 'All Wells', 'value': 'All'}] + [{'label': w, 'value': w} for w in wells]
+    msg = f'Loaded {len(records)} rows from {filename}'
+    return records, msg, options
+
+app.callback(
+    Output('full-data', 'data'),
+    Output('upload-message', 'children'),
+    Output('well-dropdown', 'options'),
+    Input('upload-data', 'contents'),
+    State('upload-data', 'filename')
+)(update_upload_callback)
+
+# 2) Table + history: filter by well, delete, undo
+@app.callback(
+    Output('data-table','data'),
+    Output('history-store','data'),
+    Input('well-dropdown','value'),
+    Input('delete-btn','n_clicks'),
+    Input('undo-btn','n_clicks'),
+    Input('rate-time-fig','selectedData'),
+    State('full-data','data'),
+    State('data-table','data'),
+    State('history-store','data')
+)
+def update_table(well, del_clicks, undo_clicks, selectedData, full_data, current_data, history):
+    ctx = dash.callback_context.triggered
+    if not ctx:
+        return [], []
+    trigger = dash.callback_context.triggered[0]['prop_id'].split('.')[0]
+    # on well change or initial
+    if trigger == 'well-dropdown':
+        data = full_data or []
+        if well and well != 'All':
+            data = [r for r in data if r['Well'] == well]
+        return data, [data]
+    # delete selected
+    if trigger == 'delete-btn' and selectedData and current_data:
+        prev = current_data.copy()
+        times = {pt['x'] for pt in selectedData['points']}
+        filtered = [r for r in prev if r['Time'] not in times]
+        return filtered, history + [prev]
+    # undo
+    if trigger == 'undo-btn' and history:
+        last = history[-1]
+        return last, history[:-1]
+    # default
+    return current_data, history
+
+# 3) Graph callback: DCA fitting and forecast
+@app.callback(
+    Output('rate-time-fig','figure'),
+    Output('rate-cum-fig','figure'),
+    Output('param-table','data'),
+    Input('refit-btn','n_clicks'),
+    State('data-table','data')
+)
+def update_graphs(n_clicks, records):
+    if not records:
+        return go.Figure(), go.Figure(), []
+    df = pd.DataFrame(records)
+    t, q = df['Time'].values, df['Rate'].values
+    t_fore = np.linspace(0, t.max()+24, 200)
+    try:
+        qi, di, b = curve_fit(arps_hyperbolic, t, q, bounds=(0, [1e6,1,1]))[0]
+    except Exception as e:
+        err = go.Figure().add_annotation(text=str(e), showarrow=False)
+        return err, err, []
+    # forecast based on detected model
+    if abs(b) < 1e-6:
+        q_fit = arps_exponential(t_fore, qi, di)
+        label = 'Exponential'
+    elif abs(b-1) < 1e-6:
+        q_fit = arps_harmonic(t_fore, qi, di)
+        label = 'Harmonic'
+    else:
+        q_fit = arps_hyperbolic(t_fore, qi, di, b)
+        label = f'Hyperbolic (b={b:.2f})'
+    # Rate vs Time
+    fig_rt = go.Figure([
+        go.Scatter(x=t, y=q, mode='markers', name='Actual'),
+        go.Scatter(x=t_fore, y=q_fit, mode='lines', name=f'Forecast ({label})', line=dict(dash='dash'))
+    ])
+    fig_rt.update_layout(
+        title='Rate vs Time', xaxis_title='Time (months)', yaxis_title='Rate', dragmode='lasso'
+    )
+    # Rate vs Cumulative with forecast
+    cum_fit = np.cumsum(q_fit) * (t_fore[1] - t_fore[0])
+    fig_rc = go.Figure()
+    # actual data
+    fig_rc.add_trace(go.Scatter(
+        x=df['Cumulative'], y=q, mode='markers', name='Actual'
+    ))
+    # forecast curve
+    fig_rc.add_trace(go.Scatter(
+        x=cum_fit, y=q_fit, mode='lines', name=f'Forecast ({label})', line=dict(dash='dash')
+    ))
+    fig_rc.update_layout(
+        title='Rate vs Cumulative', xaxis_title='Cumulative', yaxis_title='Rate'
+    )
+    # parameters table
+    params = [
+        {'param':'qi','value':float(qi)},
+        {'param':'di','value':float(di)},
+        {'param':'b','value':float(b)}
+    ]
+    return fig_rt, fig_rc, params
+
+# 4) Custom curve callback
+@app.callback(
+    Output('custom-param-table','data'),
+    Output('custom-fig','figure'),
+    Input('custom-btn','n_clicks'),
+    State('qi-input','value'),
+    State('di-input','value'),
+    State('b-input','value'),
+    State('data-table','data')
+)
+def update_custom(n, qi_val, di_val, b_val, records):
+    if not records or qi_val is None or di_val is None or b_val is None:
+        return [], go.Figure()
+    df = pd.DataFrame(records)
+    t_existing, q_existing = df['Time'].values, df['Rate'].values
+    t_fore = np.linspace(0, t_existing.max()+24, 200)
+    if abs(b_val) < 1e-6:
+        q_custom = arps_exponential(t_fore, qi_val, di_val)
+        label = 'Exponential'
+    elif abs(b_val-1) < 1e-6:
+        q_custom = arps_harmonic(t_fore, qi_val, di_val)
+        label = 'Harmonic'
+    else:
+        q_custom = arps_hyperbolic(t_fore, qi_val, di_val, b_val)
+        label = f'Hyperbolic (b={b_val:.2f})'
+    custom_params = [
+        {'param':'qi','value':qi_val},
+        {'param':'di','value':di_val},
+        {'param':'b','value':b_val},
+        {'param':'model','value':label}
+    ]
+    fig = go.Figure([
+        go.Scatter(x=t_existing, y=q_existing, mode='markers', name='Data'),
+        go.Scatter(x=t_fore, y=q_custom, mode='lines', name='Custom ' + label)
+    ])
+    fig.update_layout(title='Custom Curve vs Data', xaxis_title='Time', yaxis_title='Rate')
+    return custom_params, fig
+
+if __name__ == '__main__':
+    app.run(debug=True)
